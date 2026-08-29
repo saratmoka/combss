@@ -1,8 +1,11 @@
-"""
-combss.cv
+"""Cross-validation helpers for COMBSS.
 
-Leave-one-out cross-validation for selecting the ridge penalty lambda
-in the COMBSS Frank-Wolfe algorithm.
+``cross_validate`` is the recommended, leakage-free workflow: feature
+selection is rerun inside every outer training fold before held-out scoring.
+
+The older ``select_lambda`` helper is retained for compatibility. It selects
+features once on the full data and is therefore deprecated for performance
+estimation or model-size selection.
 
 Workflow
 --------
@@ -18,15 +21,20 @@ For each candidate lambda in a grid:
 The best lambda is reported both overall (optimising mean LOOCV score across k)
 and per-k (optimising LOOCV score for each individual k).
 
-Note: feature *selection* uses the full dataset; only the final refit is
-cross-validated. This is consistent with standard practice in
-best-subset-selection literature.
 """
+
+import math
+import warnings
 
 import numpy as np
 import pandas as pd
 from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import accuracy_score, log_loss, mean_squared_error
 import combss._opt_glm as oglm
+from combss._refit import _fold_splitter, fit_selected_support
+from combss.linear import model as LinearModel
+from combss.logistic import model as LogisticModel
+from combss.multinomial import model as MultinomialModel
 
 
 # ================================================================
@@ -200,6 +208,12 @@ def select_lambda(X, y, q, C=None,
     results_df : DataFrame
         Columns: lambda, k, loocv_acc/loocv_mse, selected.
     """
+    warnings.warn(
+        "`select_lambda` selects features on the full data and is deprecated. "
+        "Use `combss.cv.cross_validate` for leakage-free model-size selection.",
+        FutureWarning,
+        stacklevel=2,
+    )
     if model_type in ('logit', 'multinomial') and C is None:
         raise ValueError("C (number of classes) is required for logit/multinomial.")
 
@@ -288,3 +302,311 @@ def select_lambda(X, y, q, C=None,
         print(f"{'=' * 55}")
 
     return best_lambda, best_lambda_per_k, results_df
+
+
+def _resolve_cv_family(family):
+    aliases = {
+        "linear": "gaussian",
+        "gaussian": "gaussian",
+        "logit": "binomial",
+        "logistic": "binomial",
+        "binomial": "binomial",
+        "multinomial": "multinomial",
+    }
+    try:
+        return aliases[str(family).lower()]
+    except KeyError as error:
+        raise ValueError(
+            "`family` must be 'gaussian', 'binomial', or 'multinomial'."
+        ) from error
+
+
+def _cv_model_class(family):
+    return {
+        "gaussian": LinearModel,
+        "binomial": LogisticModel,
+        "multinomial": MultinomialModel,
+    }[family]
+
+
+def _fit_selection_path(
+    X,
+    y,
+    family,
+    q,
+    lambda_selection,
+    Niter,
+    alpha,
+    scale,
+    mandatory_features,
+    inner_tol,
+    verbose,
+):
+    estimator = _cv_model_class(family)()
+    kwargs = dict(
+        q=q,
+        Niter=Niter,
+        lambda_selection=lambda_selection,
+        alpha=alpha,
+        scale=scale,
+        mandatory_features=mandatory_features,
+        inner_tol=inner_tol,
+        patience=None,
+        refit="none",
+        verbose=verbose,
+    )
+    if family == "gaussian":
+        kwargs["method"] = "fw"
+    estimator.fit(X, y, **kwargs)
+    return estimator
+
+
+def _outer_fold_error(fitted, X_valid, y_valid, family, measure):
+    support = fitted["support"]
+    model = fitted["final_model"]
+    X_selected = X_valid[:, support]
+    if family == "gaussian":
+        return float(mean_squared_error(y_valid, model.predict(X_selected)))
+    if measure == "class":
+        return float(1.0 - accuracy_score(y_valid, model.predict(X_selected)))
+    probability = model.predict_proba(X_selected)
+    return float(log_loss(y_valid, probability, labels=np.unique(y_valid)))
+
+
+def cross_validate(
+    X,
+    y,
+    k_grid=None,
+    q=None,
+    family="gaussian",
+    n_folds=5,
+    selection_rule="min",
+    cv_measure=None,
+    lambda_selection=None,
+    mandatory_features=None,
+    Niter=25,
+    alpha=0.01,
+    scale=True,
+    inner_tol=1e-4,
+    refit="ridge",
+    lambda_refit=None,
+    refit_rule="lambda.min",
+    refit_measure=None,
+    refit_lambda_grid=None,
+    refit_n_folds=10,
+    random_state=None,
+    standardize_refit=True,
+    verbose=False,
+):
+    """Select model size with leakage-free nested cross-validation.
+
+    COMBSS selection is rerun on each outer training fold.  For every
+    candidate ``k``, the final-model ridge penalty is either the exact
+    ``lambda_refit`` supplied by the caller or is tuned using only that outer
+    training fold.  The held-out fold is used once for scoring.  After choosing
+    ``k``, selection and final refitting are rerun on all observations.
+
+    Parameters
+    ----------
+    X : array-like of shape (n_samples, n_features)
+        Design matrix without an intercept column.
+    y : array-like of shape (n_samples,)
+        Continuous response or class labels.
+    k_grid : array-like of int, optional
+        Candidate total model sizes. Defaults to ``1, ..., q``.
+    q : int, optional
+        Largest candidate size when ``k_grid`` is omitted. Defaults to
+        ``min(n, p)``.
+    family : {'gaussian', 'binomial', 'multinomial'}
+        Model family; ``linear``, ``logit``, and ``logistic`` are aliases.
+    n_folds : int, default=5
+        Number of outer folds. Classification folds are stratified.
+    selection_rule : {'min', '1se'}, default='min'
+        Choose minimum mean outer error, or the smallest ``k`` within one
+        standard error of the minimum.
+    cv_measure : {'mse', 'class', 'deviance'}, optional
+        Outer-fold measure. Defaults to MSE for Gaussian and classification
+        error for classification families.
+
+    Other parameters are passed to COMBSS selection and selected-support
+    refitting.
+
+    Returns
+    -------
+    model
+        A final fitted COMBSS estimator. ``best_k_``, ``outer_cv_results_``,
+        ``outer_fold_results_``, and ``selection_rule_`` describe the nested
+        CV selection.
+    """
+    family = _resolve_cv_family(family)
+    if refit not in ("ridge", "ridge_cv"):
+        raise ValueError("Nested CV requires `refit='ridge'` or 'ridge_cv'.")
+    if selection_rule not in ("min", "1se"):
+        raise ValueError("`selection_rule` must be 'min' or '1se'.")
+
+    X_names = np.asarray(X.columns, dtype=object) if hasattr(X, "columns") else None
+    X_array = np.asarray(X, dtype=float)
+    y_array = np.asarray(y)
+    if X_array.ndim != 2 or y_array.ndim != 1:
+        raise ValueError("`X` must be 2D and `y` must be 1D.")
+    if X_array.shape[0] != y_array.shape[0]:
+        raise ValueError("`X` and `y` must have the same number of rows.")
+    n, p = X_array.shape
+
+    mandatory = [] if mandatory_features is None else mandatory_features
+    mandatory_count = len({int(value) for value in mandatory})
+    if k_grid is None:
+        q = min(n, p) if q is None else q
+        k_grid = np.arange(max(1, mandatory_count), int(q) + 1)
+    else:
+        k_grid = np.asarray(k_grid)
+        if k_grid.ndim != 1 or k_grid.size == 0:
+            raise ValueError("`k_grid` must contain at least one model size.")
+        if np.any(k_grid != k_grid.astype(int)):
+            raise ValueError("Every `k_grid` value must be an integer.")
+        k_grid = k_grid.astype(int)
+    k_grid = np.unique(k_grid)
+    if np.any(k_grid < max(1, mandatory_count)) or np.any(k_grid > p):
+        raise ValueError(
+            "Every `k_grid` value must be feasible and include all mandatory features."
+        )
+    if q is not None and int(q) < int(np.max(k_grid)):
+        raise ValueError("`q` cannot be smaller than the largest `k_grid` value.")
+    q_path = int(np.max(k_grid))
+
+    if cv_measure is None:
+        cv_measure = "mse" if family == "gaussian" else "class"
+    allowed = ("mse", "deviance") if family == "gaussian" else (
+        "class",
+        "deviance",
+    )
+    if cv_measure not in allowed:
+        raise ValueError(f"`cv_measure` must be one of {allowed} for {family}.")
+
+    splitter = _fold_splitter(y_array, family, n_folds, random_state)
+    splits = list(splitter.split(
+        X_array,
+        y_array if family != "gaussian" else None,
+    ))
+    minimum_training_size = min(len(train) for train, _ in splits)
+    if np.max(k_grid) > min(minimum_training_size, p):
+        raise ValueError(
+            "The largest `k_grid` value exceeds the size of an outer training fold."
+        )
+
+    fold_rows = []
+    for fold_number, (train_index, valid_index) in enumerate(splits, start=1):
+        X_train = X_array[train_index]
+        y_train = y_array[train_index]
+        X_valid = X_array[valid_index]
+        y_valid = y_array[valid_index]
+        path = _fit_selection_path(
+            X_train,
+            y_train,
+            family,
+            q_path,
+            lambda_selection,
+            Niter,
+            alpha,
+            scale,
+            mandatory_features,
+            inner_tol,
+            False,
+        )
+        size_to_support = dict(zip(path.subset_sizes_, path.subset_list_))
+
+        for k in k_grid:
+            inner_seed = (
+                None if random_state is None else int(random_state) + fold_number
+            )
+            fitted = fit_selected_support(
+                X_train,
+                y_train,
+                size_to_support[int(k)],
+                family,
+                lambda_refit=lambda_refit,
+                refit_rule=refit_rule,
+                refit_measure=refit_measure,
+                refit_lambda_grid=refit_lambda_grid,
+                refit_n_folds=refit_n_folds,
+                random_state=inner_seed,
+                standardize=standardize_refit,
+            )
+            error = _outer_fold_error(
+                fitted,
+                X_valid,
+                y_valid,
+                family,
+                cv_measure,
+            )
+            fold_rows.append({
+                "fold": fold_number,
+                "k": int(k),
+                "error": error,
+                "score": 1.0 - error if cv_measure == "class" else -error,
+                "lambda_refit": fitted["lambda_refit"],
+                "selected": fitted["support"].tolist(),
+                "n_train": len(train_index),
+                "n_valid": len(valid_index),
+            })
+        if verbose:
+            print(f"Completed outer fold {fold_number}/{len(splits)}")
+
+    fold_results = pd.DataFrame(fold_rows)
+    summary_rows = []
+    for k in k_grid:
+        errors = fold_results.loc[fold_results["k"] == int(k), "error"].to_numpy()
+        std_error = float(np.std(errors, ddof=1)) if len(errors) > 1 else 0.0
+        summary_rows.append({
+            "k": int(k),
+            "mean_error": float(np.mean(errors)),
+            "std_error": std_error,
+            "se": std_error / math.sqrt(len(errors)),
+            "n_folds": len(errors),
+        })
+    cv_results = pd.DataFrame(summary_rows).sort_values("k").reset_index(drop=True)
+    min_index = int(cv_results["mean_error"].idxmin())
+    if selection_rule == "min":
+        best_k = int(cv_results.loc[min_index, "k"])
+    else:
+        threshold = float(
+            cv_results.loc[min_index, "mean_error"] + cv_results.loc[min_index, "se"]
+        )
+        best_k = int(cv_results.loc[
+            cv_results["mean_error"] <= threshold, "k"
+        ].min())
+
+    final_X = X if X_names is not None else X_array
+    final_estimator = _cv_model_class(family)()
+    final_kwargs = dict(
+        k=best_k,
+        q=max(q_path, best_k),
+        Niter=Niter,
+        lambda_selection=lambda_selection,
+        alpha=alpha,
+        scale=scale,
+        mandatory_features=mandatory_features,
+        inner_tol=inner_tol,
+        patience=None,
+        refit=refit,
+        lambda_refit=lambda_refit,
+        refit_rule=refit_rule,
+        refit_measure=refit_measure,
+        refit_lambda_grid=refit_lambda_grid,
+        refit_n_folds=refit_n_folds,
+        random_state=random_state,
+        standardize_refit=standardize_refit,
+        verbose=False,
+    )
+    if family == "gaussian":
+        final_kwargs["method"] = "fw"
+    final_estimator.fit(final_X, y_array, **final_kwargs)
+    final_estimator.outer_cv_results_ = cv_results
+    final_estimator.outer_fold_results_ = fold_results
+    final_estimator.selection_rule_ = selection_rule
+    final_estimator.cv_measure_ = cv_measure
+    final_estimator.outer_n_folds_ = len(splits)
+    return final_estimator
+
+
+select_model = cross_validate
