@@ -87,3 +87,25 @@ def test_prediction_rejects_wrong_column_count(monkeypatch):
     )
     with pytest.raises(ValueError, match="expects 4"):
         fitted.predict(np.ones((3, 3)))
+
+
+def test_repeated_fit_does_not_retain_old_final_model(monkeypatch):
+    def fake_fw(*args, **kwargs):
+        sizes = kwargs["k_values"]
+
+        class Result:
+            models = [np.arange(1, size + 1) for size in sizes]
+            niters = [2] * len(sizes)
+
+        return Result()
+
+    monkeypatch.setattr(linear.oglm, "fw", fake_fw)
+    X = np.arange(80.0).reshape(20, 4)
+    fitted = linear.model().fit(
+        X, X[:, 0], k=1, Niter=1, lambda_refit=0.1, verbose=False
+    )
+    assert fitted.final_model_ is not None
+
+    fitted.fit(X, X[:, 0], q=2, Niter=1, verbose=False)
+    assert fitted.final_model_ is None
+    assert fitted.best_k_ is None

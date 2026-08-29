@@ -38,42 +38,47 @@ pip install combss
 
 ```python
 import combss
-import numpy as np
-from sklearn.model_selection import train_test_split
 from sklearn.datasets import make_regression
 
 X, y = make_regression(n_samples=1000, n_features=50, n_informative=5,
                        noise=0.1, random_state=42)
-X_train, X_val, y_train, y_val = train_test_split(X, y, test_size=0.4)
 
-# Frank-Wolfe method (default) — with validation data
-model = combss.linear.model()
-model.fit(X_train, y_train, X_val=X_val, y_val=y_val, q=10)
+# Select exactly five variables, tune the final ridge penalty using only X/y,
+# and store a final predictive model.
+model = combss.linear.model().fit(
+    X, y, k=5, lambda_refit=None, refit_rule="lambda.1se",
+    random_state=42,
+)
 
-print("Best subset:", model.subset)
-print("Best MSE:", model.mse)
-
-# All subsets for k = 1, ..., q
-for k, feat in enumerate(model.subset_list, 1):
-    print(f"k={k:2d}  features={feat.tolist()}")
+print("Selected subset:", model.subset_)
+print("Final ridge penalty:", model.lambda_refit_)
+pred = model.predict(X[:10])
 ```
 
-Without validation data, `subset_list` is still available
-but `subset`, `mse`, and `coef_` will be `None`:
+To inspect a selection path without choosing a final model:
 
 ```python
 model = combss.linear.model()
-model.fit(X_train, y_train, q=10)
+model.fit(X, y, q=10)
 
-for k, feat in enumerate(model.subset_list, 1):
+for k, feat in zip(model.subset_sizes_, model.subset_list_):
     print(f"k={k:2d}  features={feat.tolist()}")
 ```
+
+Path-only fits intentionally have no `subset_`, `coef_`, or `final_model_`,
+and cannot predict until a model size is chosen.
 
 To use the original Adam + dynamic-lambda method from v1.x:
 
 ```python
+from sklearn.model_selection import train_test_split
+
+X_train, X_val, y_train, y_val = train_test_split(
+    X, y, test_size=0.3, random_state=42
+)
 model = combss.linear.model()
-model.fit(X_train, y_train, X_val=X_val, y_val=y_val, q=10, method='original')
+model.fit(X_train, y_train, X_val=X_val, y_val=y_val,
+          q=10, method='original')
 
 print("Best subset:", model.subset)
 print("Validation MSE:", model.mse)
@@ -88,14 +93,12 @@ import combss
 # X_train, X_val : (n, p) feature matrices
 # y_train, y_val : binary labels {0, 1}
 
-model = combss.logistic.model()
-model.fit(X_train, y_train, X_val=X_val, y_val=y_val, q=15)
+model = combss.logistic.model().fit(
+    X_train, y_train, k=10, lambda_refit=0.05,
+)
 
-print("Best subset:", model.subset)
-print("Best accuracy:", model.accuracy)
-
-for k, feat in enumerate(model.subset_list, 1):
-    print(f"k={k:2d}  features={feat.tolist()}")
+pred = model.predict(X_test)
+prob = model.predict_proba(X_test)
 ```
 
 ### Multinomial logistic regression
@@ -116,37 +119,51 @@ X_test  = test.iloc[:, 1:].values.astype(float)
 
 C = len(np.unique(y_train))
 
-model = combss.multinomial.model()
-model.fit(X_train, y_train, X_val=X_test, y_val=y_test, q=20, C=C)
+model = combss.multinomial.model().fit(
+    X_train, y_train, k=20, C=C, lambda_refit=None,
+    refit_rule="lambda.1se", random_state=42,
+)
 
-print("Best subset:", model.subset)
-print("Best accuracy:", model.accuracy)
-
-for k, feat in enumerate(model.subset_list, 1):
-    print(f"k={k:2d}  features={feat.tolist()}")
+print("Selected subset:", model.subset_)
+prob = model.predict_proba(X_test)
 ```
 
-### Lambda selection via LOOCV
+### Leakage-free model-size selection
 
-Select the ridge penalty using leave-one-out cross-validation:
+Use outer cross-validation when `k` is not known. Feature selection is rerun
+inside every outer training fold; `lambda_refit=None` adds training-only inner
+CV for the final ridge penalty:
 
 ```python
 import combss
 
-# Classification
-best_lam, best_lam_per_k, cv_df = combss.cv.select_lambda(
+model = combss.cv.cross_validate(
     X_train, y_train,
-    q=15, C=4,
-    model_type='multinomial',
+    family="multinomial",
+    k_grid=range(1, 16),
+    n_folds=5,
+    selection_rule="1se",
+    lambda_refit=None,
+    refit_rule="lambda.1se",
+    random_state=42,
 )
 
-# Linear regression
-best_lam, best_lam_per_k, cv_df = combss.cv.select_lambda(
-    X_train, y_train,
-    q=15,
-    model_type='linear',
-)
+print(model.best_k_)
+print(model.outer_cv_results_)
+pred = model.predict(X_test)
 ```
+
+`combss.cv.select_lambda` is retained for compatibility but warns because its
+historical implementation selects features on the full data before LOOCV.
+
+### Selection penalty versus refit penalty
+
+- `lambda_selection` regularises the inner COMBSS optimisation. It does not
+  determine sparsity; `k` does. Its default is `0`. `lam_ridge` is a deprecated
+  alias for this parameter.
+- `lambda_refit` regularises the final predictive model on the selected
+  support. Supply a non-negative number for an exact value, `0` for an
+  explicitly unpenalised fit, or `None` for training-only CV.
 
 ## API Reference
 
@@ -156,27 +173,34 @@ Best subset selection for linear regression.
 
 ```python
 model = combss.linear.model()
-model.fit(X_train, y_train, q=10)                          # FW (default), no validation
-model.fit(X_train, y_train, X_val, y_val, q=10)            # FW with validation
+model.fit(X_train, y_train, q=10)                          # Selection path only
+model.fit(X_train, y_train, k=5)                           # Fixed k + final refit
+model.fit(X_train, y_train, X_val, y_val, q=10)            # Validation chooses k
 model.fit(X_train, y_train, X_val, y_val, q=10,            # Original method
           method='original')
 ```
 
 #### Frank-Wolfe method parameters (method='fw', default)
 
-Sparsity is controlled by `k` (model size): COMBSS returns selected features for
-each k = 1, ..., q. The `lam_ridge` parameter is an optional ridge regularisation
-on the coefficients in the inner solver, unrelated to the sparsity penalty `lambda`
-used in the original method.
+Sparsity is controlled by `k` (model size). If `k` is omitted, COMBSS returns
+the path up to `q`; validation data or `combss.cv.cross_validate` can choose a
+size. Mandatory features count toward the total `k`.
 
 | Parameter | Default | Description |
 |---|---|---|
 | `q` | min(n,p) | Maximum subset size |
-| `Niter` | 25 | Number of homotopy iterations |
-| `lam_ridge` | 0 | Ridge penalty on coefficients in the inner solver |
+| `k` | None | Exact total model size; fixed-k fits create a final model |
+| `Niter` | 25 | Homotopy schedule length; the algorithm runs `2 * Niter` updates |
+| `lambda_selection` | 0 | Ridge penalty inside COMBSS selection |
+| `lam_ridge` | None | Deprecated alias for `lambda_selection` |
+| `refit` | `'ridge'` | Final-model mode; use `'none'` for selection only |
+| `lambda_refit` | None | Exact final ridge penalty; 0 is unpenalised; None tunes by CV |
+| `refit_rule` | `'lambda.min'` | Inner-CV choice: `'lambda.min'` or `'lambda.1se'` |
+| `refit_measure` | family default | `mse`, `class`, or `deviance` |
+| `refit_n_folds` | 10 | Training-only folds for final ridge tuning |
 | `alpha` | 0.01 | Frank-Wolfe step size |
 | `scale` | True | Column-normalise X |
-| `mandatory_features` | None | 1-indexed features always included |
+| `mandatory_features` | None | 1-indexed features always included; counted in `k` |
 | `inner_tol` | 1e-4 | Inner solver tolerance |
 | `patience` | 20 | Early stopping: stop after this many k with no improvement. Requires validation data. Set to None to disable |
 | `min_k` | 20 | Minimum k values before early stopping can trigger. Automatically disabled if min_k + patience > q |
@@ -205,11 +229,16 @@ lambda yields a different subset. The best subset is selected by validation MSE.
 
 | Attribute | Description |
 |---|---|
-| `subset` | Best subset (0-indexed). Requires validation data, otherwise None |
-| `coef_` | Regression coefficients (length p, zeros for unselected). Requires validation data, otherwise None |
+| `subset_` | Chosen subset (0-indexed); available for fixed-k or validation fits |
+| `best_k_` | Chosen total model size |
+| `coef_` | Full-predictor coefficients with zeros for unselected variables |
+| `intercept_` | Stored final-model intercept |
+| `final_model_` | Stored selected-support prediction pipeline |
+| `lambda_refit_` | Exact final-model penalty used |
+| `cv_results_` | Inner refit-lambda CV results, or None for a fixed penalty |
 | `mse` | Validation MSE for best subset. Requires validation data, otherwise None |
-| `lam_ridge` | Ridge penalty value used |
-| `subset_list` | List of subsets for k = 1, ..., q (0-indexed). May be shorter if early stopping triggered |
+| `lambda_selection_` | Selection-only ridge penalty |
+| `subset_list_` | Evaluated subsets; use `subset_sizes_` for their model sizes |
 
 #### Output attributes — Original method
 
@@ -239,11 +268,15 @@ in `combss.linear.model`.
 
 | Attribute | Description |
 |---|---|
-| `subset` | Best subset (0-indexed). Requires validation data, otherwise None |
-| `coef_` | Logistic coefficients (length p, zeros for unselected). Requires validation data, otherwise None |
+| `subset_` | Chosen subset (0-indexed) for fixed-k or validation fits |
+| `best_k_` | Chosen total model size |
+| `coef_` | Full-predictor logistic coefficients with unselected entries zero |
+| `intercept_`, `classes_` | Stored final-model intercept and class order |
+| `final_model_` | Stored selected-support prediction pipeline |
+| `lambda_refit_` | Exact final ridge penalty used |
 | `accuracy` | Validation accuracy for best subset. Requires validation data, otherwise None |
-| `lam_ridge` | Ridge penalty value used |
-| `subset_list` | List of subsets for k = 1, ..., q (0-indexed) |
+| `lambda_selection_` | Inner selection ridge penalty |
+| `subset_list_`, `subset_sizes_` | Evaluated support path and corresponding sizes |
 
 ### `combss.multinomial.model`
 
@@ -266,36 +299,30 @@ in `combss.linear.model`, plus:
 
 | Attribute | Description |
 |---|---|
-| `subset` | Best subset (0-indexed). Requires validation data, otherwise None |
-| `coef_` | Multinomial coefficients (shape (C, p), zeros for unselected). Requires validation data, otherwise None |
+| `subset_` | Chosen subset (0-indexed) for fixed-k or validation fits |
+| `best_k_` | Chosen total model size |
+| `coef_` | Full `(C, p)` coefficient matrix with unselected columns zero |
+| `intercept_`, `classes_` | Stored final-model intercepts and class order |
+| `final_model_` | Stored selected-support prediction pipeline |
+| `lambda_refit_` | Exact final ridge penalty used |
 | `accuracy` | Validation accuracy for best subset. Requires validation data, otherwise None |
-| `lam_ridge` | Ridge penalty value used |
-| `subset_list` | List of subsets for k = 1, ..., q (0-indexed) |
+| `lambda_selection_` | Inner selection ridge penalty |
+| `subset_list_`, `subset_sizes_` | Evaluated support path and corresponding sizes |
 
-### `combss.cv.select_lambda`
+### `combss.cv.cross_validate`
 
-LOOCV-based ridge penalty selection.
+Leakage-free nested model-size selection.
 
 ```python
-best_lam, best_lam_per_k, results_df = combss.cv.select_lambda(
-    X, y, q, C=None, lambda_grid=None, model_type='multinomial', ...
+model = combss.cv.cross_validate(
+    X, y, k_grid=range(1, 11), family="gaussian",
+    n_folds=5, selection_rule="1se", random_state=42,
 )
 ```
 
-| Parameter | Default | Description |
-|---|---|---|
-| `X` | -- | Feature matrix (n, p), no intercept |
-| `y` | -- | Response / labels |
-| `q` | -- | Maximum subset size |
-| `C` | None | Number of classes (required for classification) |
-| `lambda_grid` | [0] + logspace(-3,1,10) | Candidate ridge penalty values |
-| `Niter` | 50 | Homotopy iterations |
-| `model_type` | 'multinomial' | 'logit', 'multinomial', or 'linear' |
-| `lambda_refit` | 0 | Ridge penalty for LOOCV refit |
-
-**Returns:** `(best_lambda, best_lambda_per_k, results_df)`
-- Classification: `results_df` has columns `lambda, k, loocv_acc, selected`
-- Linear: `results_df` has columns `lambda, k, loocv_mse, selected`
+The returned estimator is refit on all observations at `best_k_` and stores
+fold-level results in `outer_fold_results_` and the aggregated model-size curve
+in `outer_cv_results_`.
 
 ### `combss.metrics`
 
@@ -311,7 +338,7 @@ result = combss.metrics.performance_metrics(X, beta_true, beta_pred)
 The Frank-Wolfe homotopy algorithm operates as follows:
 
 1. **Initialise** t = (k/p, ..., k/p) -- centroid of the k-sparse simplex T_k
-2. **For i = 1, ..., N** (homotopy loop):
+2. **For i = 1, ..., 2N** (homotopy loop):
    - Set delta_i on a geometric schedule from delta_min to delta_max
    - Solve the ridge-penalised GLM inner problem at current t
    - Compute the Danskin gradient (no Hessian required)

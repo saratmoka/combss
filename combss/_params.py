@@ -40,6 +40,11 @@ def resolve_lambda_selection(lambda_selection=None, lam_ridge=None):
 def resolve_model_sizes(n, p, q=None, k=None, mandatory_features=None):
     """Validate path/fixed model sizes and return the sizes to select."""
     mandatory = [] if mandatory_features is None else mandatory_features
+    if any(
+        isinstance(value, bool) or not isinstance(value, numbers.Integral)
+        for value in mandatory
+    ):
+        raise ValueError("`mandatory_features` must contain integer indices.")
     mandatory_count = len({int(value) for value in mandatory})
 
     if k is not None:
@@ -68,15 +73,38 @@ def resolve_model_sizes(n, p, q=None, k=None, mandatory_features=None):
     return q, k, support_sizes
 
 
+def reset_fitted_state(estimator):
+    """Clear result attributes so repeated calls cannot retain stale state."""
+    for name in (
+        "subset_",
+        "best_k_",
+        "intercept_",
+        "classes_",
+        "final_model_",
+        "lambda_refit_",
+        "lambda_refit_min_",
+        "lambda_refit_1se_",
+        "C_refit_",
+        "alpha_refit_",
+        "refit_rule_",
+        "refit_measure_",
+        "cv_results_",
+        "preprocessing_",
+        "refit_results_by_k_",
+    ):
+        setattr(estimator, name, None)
+
+
 def set_common_result_aliases(estimator, family):
     """Populate conventional fitted attributes without breaking old names."""
     estimator.family_ = family
     estimator.subset_list_ = getattr(estimator, "subset_list", None)
     estimator.subset_ = getattr(estimator, "subset", None)
-    estimator.best_k_ = getattr(
-        estimator,
-        "best_k_",
-        int(len(estimator.subset_)) if estimator.subset_ is not None else None,
+    existing_best_k = getattr(estimator, "best_k_", None)
+    estimator.best_k_ = (
+        existing_best_k
+        if existing_best_k is not None
+        else int(len(estimator.subset_)) if estimator.subset_ is not None else None
     )
     defaults = {
         "intercept_": None,

@@ -4,6 +4,7 @@ import math
 
 import numpy as np
 import pandas as pd
+import sklearn
 from sklearn.linear_model import LinearRegression, LogisticRegression, Ridge
 from sklearn.metrics import accuracy_score, log_loss, mean_squared_error
 from sklearn.model_selection import KFold, StratifiedKFold
@@ -14,6 +15,14 @@ from sklearn.preprocessing import StandardScaler
 DEFAULT_REFIT_LAMBDA_GRID = np.concatenate(
     ([0.0], np.logspace(-4, 1, 12))
 )
+
+
+def _unpenalized_logistic_value():
+    """Return the spelling supported across scikit-learn >= 1.0."""
+    version = tuple(
+        int(part) for part in sklearn.__version__.split(".")[:2]
+    )
+    return None if version >= (1, 2) else "none"
 
 
 def default_refit_measure(family):
@@ -81,7 +90,10 @@ def _make_refit_pipeline(family, lambda_refit, n_samples, standardize):
         if family == "multinomial":
             kwargs["multi_class"] = "multinomial"
         if lambda_refit == 0:
-            estimator = LogisticRegression(penalty="none", **kwargs)
+            estimator = LogisticRegression(
+                penalty=_unpenalized_logistic_value(),
+                **kwargs,
+            )
         else:
             estimator = LogisticRegression(
                 penalty="l2",

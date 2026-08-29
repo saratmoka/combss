@@ -14,6 +14,7 @@ import combss._opt_glm as oglm
 from combss._params import (
     resolve_lambda_selection,
     resolve_model_sizes,
+    reset_fitted_state,
     set_common_result_aliases,
 )
 from combss._refit import finalize_support_refit
@@ -28,22 +29,21 @@ class model:
     """
     COMBSS model for best subset selection in multinomial logistic regression.
 
-    Methods
-    -------
-    fit(X_train, y_train, ...)
-        Run COMBSS to select the best subset of predictors.
-
-    Attributes (available after fitting)
-    ------------------------------------
+    Attributes
+    ----------
     subset : ndarray or None
-        Indices of the best subset (0-indexed). Requires validation data.
+        Chosen predictor indices (0-indexed). Available for fixed-k or
+        validation-selected fits.
     accuracy : float or None
         Validation accuracy for the best subset. Requires validation data.
     coef_ : ndarray or None
-        Multinomial coefficients (shape (C, p), zeros for unselected).
-        Requires validation data.
-    lam_ridge : float
-        Ridge penalty used in the inner solver.
+        Final coefficients (shape (C, p), zeros for unselected).
+    lambda_selection_ : float
+        Ridge penalty used only inside COMBSS selection.
+    lambda_refit_ : float or None
+        Exact ridge penalty used by the stored final model.
+    final_model_ : sklearn Pipeline or None
+        Stored model used by :meth:`predict` and :meth:`predict_proba`.
     subset_list : list
         Subsets for k = 1, ..., q (0-indexed). May be shorter if early
         stopping was triggered.
@@ -97,15 +97,17 @@ class model:
             Class labels in {1, ..., C}.
         X_val : ndarray (n_val, p), optional
             Validation design matrix. When provided, the best subset
-            is selected by validation accuracy and coef_ are computed.
+            is selected by validation accuracy from the refitted models.
         y_val : ndarray (n_val,), optional
             Validation labels.
         q : int, optional
             Maximum subset size. Defaults to min(n, p).
+        k : int, optional
+            Exact total model size. Mandatory features count toward this size.
         C : int, optional
             Number of classes. If None, inferred from y_train.
         Niter : int
-            Number of homotopy iterations (default 25).
+            Homotopy schedule length; each k receives ``2 * Niter`` updates.
         lam_ridge : float or None
             Deprecated alias for ``lambda_selection``.
         lambda_selection : float or None
@@ -128,8 +130,26 @@ class model:
         min_k : int
             Minimum k values to evaluate before early stopping can
             trigger (default 20). Capped so min_k + patience <= p.
+        refit : {'ridge', 'ridge_cv', 'none'}
+            Final selected-support model mode.
+        lambda_refit : float or None
+            Exact final ridge penalty, zero for unpenalised, or None for
+            training-only tuning.
+        refit_rule : {'lambda.min', 'lambda.1se'}
+            Inner-CV penalty rule.
+        refit_measure : {'class', 'deviance'} or None
+            Inner-CV measure; defaults to ``class``.
+        refit_lambda_grid : array-like or None
+            Optional non-negative final-penalty grid.
+        refit_n_folds : int
+            Number of training-only refit folds.
+        random_state : int or None
+            Random seed for refit folds.
+        standardize_refit : bool
+            Standardize selected predictors within every final fit.
         """
 
+        reset_fitted_state(self)
         lambda_selection_value = resolve_lambda_selection(
             lambda_selection=lambda_selection,
             lam_ridge=lam_ridge,

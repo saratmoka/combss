@@ -19,6 +19,7 @@ import combss._opt_glm as oglm
 from combss._params import (
     resolve_lambda_selection,
     resolve_model_sizes,
+    reset_fitted_state,
     set_common_result_aliases,
 )
 from combss._refit import finalize_support_refit
@@ -29,40 +30,30 @@ class model:
     """
     COMBSS model for best subset selection in linear regression.
 
-    Methods
-    -------
-    fit(X_train, y_train, ...)
-        Run COMBSS to select the best subset of predictors.
-
-    Attributes (after fitting with method='fw', the Frank-Wolfe method)
-    ---------------------------------------------
+    Attributes
+    ----------
     subset : ndarray or None
-        Indices of the best subset (0-indexed). Requires validation data.
+        Chosen predictor indices (0-indexed). Available for fixed-k or
+        validation-selected fits.
     mse : float or None
         Validation MSE for the best subset. Requires validation data.
     coef_ : ndarray or None
-        Regression coefficients (length p, zeros for unselected).
-        Requires validation data.
+        Final coefficients (length p, zeros for unselected). Available when a
+        final model is fitted.
     subset_list : list
-        Subsets for k = 1, ..., q (0-indexed). May be shorter than q
-        if early stopping was triggered.
-    lam_ridge : float
-        Ridge penalty used in the inner solver.
+        Frank-Wolfe subsets for the requested model sizes, or original-method
+        subsets across its lambda grid (0-indexed).
+    lambda_selection_ : float
+        Ridge penalty used only inside COMBSS selection.
+    lambda_refit_ : float or None
+        Exact ridge penalty used by the final predictive model.
+    final_model_ : sklearn Pipeline or None
+        Stored selected-support model used by :meth:`predict`.
 
-    Attributes (after fitting with method='original')
-    --------------------------------------------------
-    subset : ndarray
-        Indices of the best subset (0-indexed).
-    coef_ : ndarray
-        Regression coefficients (length p, zeros for unselected).
-    mse : float
-        Validation MSE for the best subset.
     lambda_ : float
-        Optimal lambda value.
-    subset_list : list
-        Subsets across the lambda grid (0-indexed).
+        Optimal selection lambda for ``method='original'``.
     lambda_list : list
-        Lambda grid values.
+        Selection lambda grid for ``method='original'``.
     """
 
     def __init__(self):
@@ -119,11 +110,14 @@ class model:
         X_val : ndarray (n_val, p), optional
             Validation design matrix. Required for method='original'.
             Optional for method='fw'; when provided, the best subset
-            is selected by validation MSE and coef_ are computed.
+            is selected by validation MSE from the refitted models.
         y_val : ndarray (n_val,), optional
             Validation response. Required for method='original'.
         q : int, optional
             Maximum subset size. Defaults to min(n, p).
+        k : int, optional
+            Exact total model size. Mandatory features count toward this size.
+            A fixed-k fit creates a final model unless ``refit='none'``.
         method : str
             ``'fw'`` (default) for the Frank-Wolfe homotopy algorithm, or
             ``'original'`` for the Adam + dynamic lambda grid method.
@@ -131,7 +125,8 @@ class model:
         Frank-Wolfe method parameters (method='fw')
         -------------------------------------
         Niter : int
-            Number of homotopy iterations (default 25).
+            Homotopy schedule length (default 25). COMBSS performs exactly
+            ``2 * Niter`` Frank-Wolfe updates for each requested k.
         lam_ridge : float or None
             Deprecated alias for ``lambda_selection``.
         lambda_selection : float or None
@@ -156,7 +151,26 @@ class model:
             Minimum number of k values to evaluate before early stopping
             can trigger (default 20). Together with patience, the total
             k values evaluated is at least min(min_k + patience, q),
-            capped so that min_k + patience <= p.
+            capped by the evaluated model-size path.
+        refit : {'ridge', 'ridge_cv', 'none'}
+            Final selected-support model mode. ``ridge_cv`` is an alias for
+            ``ridge``; use ``none`` for selection only.
+        lambda_refit : float or None
+            Final-model ridge penalty. A non-negative number is used exactly,
+            zero requests an unpenalised fit, and None tunes using only the
+            training data.
+        refit_rule : {'lambda.min', 'lambda.1se'}
+            Rule used when tuning ``lambda_refit`` (default ``lambda.min``).
+        refit_measure : str or None
+            Inner-CV measure. Defaults to ``mse`` for linear regression.
+        refit_lambda_grid : array-like or None
+            Optional non-negative candidate grid for refit tuning.
+        refit_n_folds : int
+            Number of training-only refit folds (default 10).
+        random_state : int or None
+            Random seed for refit folds.
+        standardize_refit : bool
+            Standardize selected predictors within every final fit.
 
         Original method parameters (method='original')
         -----------------------------------------------
@@ -184,6 +198,7 @@ class model:
             Conjugate gradient tolerance (default 1e-5).
         """
 
+        reset_fitted_state(self)
         if method == 'fw':
             lambda_selection_value = resolve_lambda_selection(
                 lambda_selection=lambda_selection,

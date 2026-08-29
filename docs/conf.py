@@ -18,6 +18,7 @@ napoleon_numpy_docstring = True
 # Autodoc settings
 autodoc_member_order = "bysource"
 autodoc_typehints = "description"
+autodoc_mock_imports = ["numpy", "pandas", "scipy", "sklearn"]
 
 # General settings
 templates_path = ["_templates"]
@@ -25,7 +26,6 @@ exclude_patterns = ["_build", "Thumbs.db", ".DS_Store"]
 
 # HTML output
 html_theme = "sphinx_rtd_theme"
-html_static_path = ["_static"]
 html_logo = "../combss_logo.png"
 html_theme_options = {
     "logo_only": False,

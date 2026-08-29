@@ -7,8 +7,8 @@ The older ``select_lambda`` helper is retained for compatibility. It selects
 features once on the full data and is therefore deprecated for performance
 estimation or model-size selection.
 
-Workflow
---------
+Legacy ``select_lambda`` workflow
+---------------------------------
 For each candidate lambda in a grid:
   1. Run COMBSS on the full training data -> selected features S_k for k = 1..q.
   2. For each k, evaluate S_k via LOOCV on the refit step:
@@ -28,10 +28,9 @@ import warnings
 
 import numpy as np
 import pandas as pd
-from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import accuracy_score, log_loss, mean_squared_error
 import combss._opt_glm as oglm
-from combss._refit import _fold_splitter, fit_selected_support
+from combss._refit import _fold_splitter, fit_refit_model, fit_selected_support
 from combss.linear import model as LinearModel
 from combss.logistic import model as LogisticModel
 from combss.multinomial import model as MultinomialModel
@@ -127,19 +126,16 @@ def loocv_accuracy(X_sel, y, lambda_refit=0.0):
         if len(np.unique(y_tr)) < len(classes):
             continue
 
-        if lambda_refit > 0:
-            clf = LogisticRegression(
-                penalty='l2', C=1.0 / (2.0 * lambda_refit),
-                solver='lbfgs', max_iter=5000,
-            )
-        else:
-            clf = LogisticRegression(
-                penalty=None, solver='lbfgs', max_iter=5000,
-            )
-
         try:
-            clf.fit(X_tr, y_tr)
-            n_correct += int(clf.predict(X_te)[0] == y_te)
+            family = "binomial" if len(classes) == 2 else "multinomial"
+            fitted = fit_refit_model(
+                X_tr,
+                y_tr,
+                family,
+                lambda_refit,
+                standardize=False,
+            )
+            n_correct += int(fitted["final_model"].predict(X_te)[0] == y_te)
             n_valid += 1
         except Exception:
             pass
@@ -166,9 +162,9 @@ def select_lambda(X, y, q, C=None,
     for k = 1..q on the full data.  Each selected model is then evaluated by
     LOOCV on the refit step.
 
-    Note: this lambda is a ridge penalty on the coefficients in the inner
-    solver (lam_ridge in the model classes), NOT the sparsity penalty used
-    in the original COMBSS method.
+    Note: this grid varies ``lambda_selection``, the ridge penalty used only
+    in the inner selector. It is not the final-model ``lambda_refit`` and is
+    unrelated to the original method's sparsity-penalty grid.
 
     Parameters
     ----------
@@ -433,7 +429,7 @@ def cross_validate(
 
     Returns
     -------
-    model
+    object
         A final fitted COMBSS estimator. ``best_k_``, ``outer_cv_results_``,
         ``outer_fold_results_``, and ``selection_rule_`` describe the nested
         CV selection.
