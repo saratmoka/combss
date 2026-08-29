@@ -22,6 +22,7 @@ from combss._params import (
     set_common_result_aliases,
 )
 from combss._refit import finalize_support_refit
+from combss._predict import predict_from_stored_model
 
 
 class model:
@@ -66,6 +67,10 @@ class model:
 
     def __init__(self):
         pass
+
+    def predict(self, X):
+        """Predict from the stored final selected-support model."""
+        return predict_from_stored_model(self, X)
 
     def fit(self, X_train, y_train, X_val=None, y_val=None,
             q=None,
@@ -186,6 +191,8 @@ class model:
             )
             if hasattr(X_train, "columns"):
                 self.feature_names_in_ = np.asarray(X_train.columns, dtype=object)
+            elif hasattr(self, "feature_names_in_"):
+                del self.feature_names_in_
             X_train = np.asarray(X_train, dtype=float)
             y_train = np.asarray(y_train)
             n, p = X_train.shape
