@@ -383,7 +383,8 @@ def fw(X, y, q,
        mandatory_features=None,
        model_type='logit',
        C=2,
-       inner_tol=1e-4):
+       inner_tol=1e-4,
+       k_values=None):
     """
     Run COMBSS Frank-Wolfe homotopy for model sizes k = 1, ..., q.
 
@@ -398,6 +399,9 @@ def fw(X, y, q,
         - real-valued for linear
     q : int
         Maximum subset size to search.
+    k_values : iterable of int or None
+        Exact total model sizes to evaluate. Defaults to ``1, ..., q``.
+        Mandatory features count toward every requested size.
     Niter : int
         Number of homotopy iterations (default 25).
     delta_min, delta_max : float or None
@@ -426,10 +430,37 @@ def fw(X, y, q,
         and .niters (list of iteration counts).
     """
     n, p = X.shape
+    n_features = p - 1
+
+    if Niter < 1:
+        raise ValueError("`Niter` must be at least 1.")
+    if q < 1 or q > n_features:
+        raise ValueError("`q` must be between 1 and the number of predictors.")
 
     if mandatory_features is None:
         mandatory_features = []
-    mandatory_features = set(mandatory_features)
+    mandatory_features = {int(j) for j in mandatory_features}
+    if any(j < 1 or j > n_features for j in mandatory_features):
+        raise ValueError(
+            "`mandatory_features` must contain 1-indexed predictor columns."
+        )
+
+    if k_values is None:
+        k_values = list(range(1, q + 1))
+    else:
+        k_values = [int(k) for k in k_values]
+        if not k_values:
+            raise ValueError("`k_values` must contain at least one model size.")
+        if any(k < 1 or k > q for k in k_values):
+            raise ValueError("Every requested model size must be between 1 and `q`.")
+
+    mandatory_count = len(mandatory_features)
+    invalid_k = [k for k in k_values if k < mandatory_count]
+    if invalid_k:
+        raise ValueError(
+            "Requested model size k cannot be smaller than the number of "
+            f"mandatory features ({mandatory_count}); invalid k={invalid_k[0]}."
+        )
 
     optional_features = np.array([j for j in range(1, p) if j not in mandatory_features])
     t_len = len(optional_features)
@@ -437,6 +468,7 @@ def fw(X, y, q,
     # Column normalisation
     if scale:
         col_norms = np.linalg.norm(X[:, 1:], axis=0)
+        col_norms[col_norms == 0] = 1.0
         X_norm = X.copy()
         X_norm[:, 1:] /= col_norms
     else:
@@ -447,38 +479,53 @@ def fw(X, y, q,
         mand_0 = np.array([j - 1 for j in mandatory_features], dtype=int)
         X_norm, perm, inv_perm, m = mg.move_mandatory_to_front(X_norm, mand_0)
 
-    # Penalty schedule calibration
-    if model_type == 'multinomial':
-        X_sel = X_norm[:, m:]
-    else:
-        X_sel = X_norm[:, optional_features]
+    requires_optional_selection = any(k > mandatory_count for k in k_values)
+    if requires_optional_selection:
+        if t_len == 0:
+            raise ValueError("No optional features remain for the requested model size.")
 
-    cal = _calibrate(X_sel, n, family=model_type)
-    if delta_min is None:
-        delta_min = cal['delta_min']
-    if delta_max is None:
-        delta_max = cal['delta_max']
-    r = (delta_max / delta_min) ** (1.0 / Niter)
+        # Penalty schedule calibration
+        if model_type == 'multinomial':
+            X_sel = X_norm[:, m:]
+        else:
+            X_sel = X_norm[:, optional_features]
 
-    if verbose:
-        print(f"  Calibration: nu_max={cal['nu_max']:.4f} | "
-              f"delta_conc={cal['delta_conc']:.6f} | "
-              f"delta_min={delta_min:.6f} | delta_max={delta_max:.6f} | r={r:.6f}")
+        cal = _calibrate(X_sel, n, family=model_type)
+        if delta_min is None:
+            delta_min = cal['delta_min']
+        if delta_max is None:
+            delta_max = cal['delta_max']
+        r = (delta_max / delta_min) ** (1.0 / Niter)
+
+        if verbose:
+            print(f"  Calibration: nu_max={cal['nu_max']:.4f} | "
+                  f"delta_conc={cal['delta_conc']:.6f} | "
+                  f"delta_min={delta_min:.6f} | delta_max={delta_max:.6f} | r={r:.6f}")
 
     model_list = []
     niter_list = []
 
-    for k in range(1, q + 1):
+    for k in k_values:
         if verbose:
             print(f"  k = {k}")
 
-        t = np.ones(t_len) * (k / t_len)  # centroid of T_k
+        k_optional = k - mandatory_count
+        if k_optional == 0:
+            selected = np.array(sorted(mandatory_features), dtype=int)
+            model_list.append(selected)
+            niter_list.append(0)
+            if verbose:
+                print(f"    selected: {selected.tolist()}")
+            continue
+
+        t = np.ones(t_len) * (k_optional / t_len)  # centroid of T_k
 
         if model_type == 'multinomial':
             xi0_hat = None
             Xi_hat = None
 
-        for i in range(1, 2 * Niter):
+        iterations_run = 0
+        for i in range(1, 2 * Niter + 1):
             delta = min(delta_min * r ** i, delta_max)
             if model_type == 'logit':
                 grad = _grad_logit(t, X_norm, y, delta, lam,
@@ -493,11 +540,12 @@ def fw(X, y, q,
                 grad = _grad_linear(t, X_norm, y, delta, lam,
                                     sorted(mandatory_features), optional_features)
 
-            model = np.argsort(grad)[:k]
+            model = np.argsort(grad)[:k_optional]
             s = np.zeros(t_len, dtype=int)
             s[model] = 1
             t = (1 - alpha) * t + alpha * s
             t = np.clip(t, 0.0001, 0.9999)
+            iterations_run += 1
 
         chosen_optional = optional_features[model].tolist()
         selected = np.sort(sorted(mandatory_features) + chosen_optional)
@@ -506,6 +554,6 @@ def fw(X, y, q,
             print(f"    selected: {selected.tolist()}")
 
         model_list.append(selected)
-        niter_list.append(Niter)
+        niter_list.append(iterations_run)
 
     return Result(model_list, niter_list)

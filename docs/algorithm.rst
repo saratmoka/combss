@@ -15,7 +15,7 @@ follows:
 1. **Initialise** :math:`t = (k/p, \ldots, k/p)` --- centroid of the
    :math:`k`-sparse simplex :math:`T_k`.
 
-2. **For** :math:`i = 1, \ldots, N` (homotopy loop):
+2. **For** :math:`i = 1, \ldots, 2N` (homotopy loop):
 
    - Set :math:`\delta_i` on a geometric schedule from :math:`\delta_{\min}`
      to :math:`\delta_{\max}`.
@@ -66,14 +66,29 @@ The original COMBSS method for linear regression (Moka et al. 2024) uses:
 Note on the two lambdas
 ^^^^^^^^^^^^^^^^^^^^^^^^
 
-The parameter called "lambda" has different meanings in the two methods:
+Three distinct controls should not be conflated:
 
 - **Original method**: :math:`\lambda` is the **sparsity penalty** in the
   COMBSS objective.  A grid of :math:`\lambda` values is searched, and each
   :math:`\lambda` yields a different subset.
-- **Frank-Wolfe method**: ``lam_ridge`` is a **ridge regularisation penalty** on the
-  coefficients in the inner solver.  Sparsity is controlled by :math:`k`
-  (the model size), not by lambda.  This parameter is typically 0 or small.
+- **Frank-Wolfe selection**: ``lambda_selection`` is a ridge penalty used only
+  in the COMBSS inner optimisation. Sparsity is controlled by :math:`k`, not
+  by this penalty. ``lam_ridge`` is a deprecated alias.
+- **Final prediction model**: ``lambda_refit`` is the ridge penalty applied
+  after a support has been selected. A numeric value is used exactly, zero
+  requests an unpenalised fit, and ``None`` tunes it using training-only CV.
+
+Prediction and nested CV
+------------------------
+
+Fixed-:math:`k` or validation-selected fits store the final selected-support
+model, its intercept, preprocessing, classes, and full-predictor coefficients.
+Prediction uses that state and never refits on new data.
+
+The recommended model-size workflow reruns COMBSS selection inside each outer
+cross-validation training fold. Any ``lambda_refit`` tuning is nested inside
+that training fold. Only after :math:`k` is chosen are selection and refitting
+rerun on the full dataset.
 
 Intercept handling
 ------------------

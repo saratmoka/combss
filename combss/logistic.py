@@ -8,30 +8,40 @@ and a warm-started sklearn L-BFGS-B inner solver.
 """
 
 import numpy as np
-from sklearn.linear_model import LogisticRegression
 import combss._opt_glm as oglm
+from combss._params import (
+    resolve_lambda_selection,
+    resolve_model_sizes,
+    reset_fitted_state,
+    set_common_result_aliases,
+)
+from combss._refit import finalize_support_refit
+from combss._predict import (
+    decision_function_from_stored_model,
+    predict_from_stored_model,
+    predict_proba_from_stored_model,
+)
 
 
 class model:
     """
     COMBSS model for best subset selection in binary logistic regression.
 
-    Methods
-    -------
-    fit(X_train, y_train, ...)
-        Run COMBSS to select the best subset of predictors.
-
-    Attributes (available after fitting)
-    ------------------------------------
+    Attributes
+    ----------
     subset : ndarray or None
-        Indices of the best subset (0-indexed). Requires validation data.
+        Chosen predictor indices (0-indexed). Available for fixed-k or
+        validation-selected fits.
     accuracy : float or None
         Validation accuracy for the best subset. Requires validation data.
     coef_ : ndarray or None
-        Logistic regression coefficients (length p, zeros for unselected).
-        Requires validation data.
-    lam_ridge : float
-        Ridge penalty used in the inner solver.
+        Final coefficients (length p, zeros for unselected).
+    lambda_selection_ : float
+        Ridge penalty used only inside COMBSS selection.
+    lambda_refit_ : float or None
+        Exact ridge penalty used by the stored final model.
+    final_model_ : sklearn Pipeline or None
+        Stored model used by :meth:`predict` and :meth:`predict_proba`.
     subset_list : list
         Subsets for k = 1, ..., q (0-indexed). May be shorter if early
         stopping was triggered.
@@ -40,17 +50,39 @@ class model:
     def __init__(self):
         pass
 
+    def predict(self, X):
+        """Predict classes from the stored final selected-support model."""
+        return predict_from_stored_model(self, X)
+
+    def predict_proba(self, X):
+        """Predict class probabilities from the stored final model."""
+        return predict_proba_from_stored_model(self, X)
+
+    def decision_function(self, X):
+        """Return decision scores from the stored final model."""
+        return decision_function_from_stored_model(self, X)
+
     def fit(self, X_train, y_train, X_val=None, y_val=None,
             q=None,
             Niter=25,
-            lam_ridge=0,
+            lam_ridge=None,
             alpha=0.01,
             scale=True,
             verbose=True,
             mandatory_features=None,
             inner_tol=1e-4,
             patience=20,
-            min_k=20):
+            min_k=20,
+            lambda_selection=None,
+            k=None,
+            refit='ridge',
+            lambda_refit=None,
+            refit_rule='lambda.min',
+            refit_measure=None,
+            refit_lambda_grid=None,
+            refit_n_folds=10,
+            random_state=None,
+            standardize_refit=True):
         """
         Fit the COMBSS model for binary logistic regression.
 
@@ -62,15 +94,20 @@ class model:
             Binary labels {0, 1}.
         X_val : ndarray (n_val, p), optional
             Validation design matrix. When provided, the best subset
-            is selected by validation accuracy and coef_ are computed.
+            is selected by validation accuracy from the refitted models.
         y_val : ndarray (n_val,), optional
             Validation labels.
         q : int, optional
             Maximum subset size. Defaults to min(n, p).
+        k : int, optional
+            Exact total model size. Mandatory features count toward this size.
         Niter : int
-            Number of homotopy iterations (default 25).
-        lam_ridge : float
-            Ridge regularisation parameter for the inner solver (default 0).
+            Homotopy schedule length; each k receives ``2 * Niter`` updates.
+        lam_ridge : float or None
+            Deprecated alias for ``lambda_selection``.
+        lambda_selection : float or None
+            Ridge regularisation inside the COMBSS inner solver. The public
+            default is 0; exact model size is controlled by ``k``.
         alpha : float
             Frank-Wolfe step size (default 0.01).
         scale : bool
@@ -88,18 +125,45 @@ class model:
         min_k : int
             Minimum k values to evaluate before early stopping can
             trigger (default 20). Capped so min_k + patience <= p.
+        refit : {'ridge', 'ridge_cv', 'none'}
+            Final selected-support model mode.
+        lambda_refit : float or None
+            Exact final ridge penalty, zero for unpenalised, or None for
+            training-only tuning.
+        refit_rule : {'lambda.min', 'lambda.1se'}
+            Inner-CV penalty rule.
+        refit_measure : {'class', 'deviance'} or None
+            Inner-CV measure; defaults to ``class``.
+        refit_lambda_grid : array-like or None
+            Optional non-negative final-penalty grid.
+        refit_n_folds : int
+            Number of training-only refit folds.
+        random_state : int or None
+            Random seed for refit folds.
+        standardize_refit : bool
+            Standardize selected predictors within every final fit.
         """
 
+        reset_fitted_state(self)
+        lambda_selection_value = resolve_lambda_selection(
+            lambda_selection=lambda_selection,
+            lam_ridge=lam_ridge,
+        )
+        if hasattr(X_train, "columns"):
+            self.feature_names_in_ = np.asarray(X_train.columns, dtype=object)
+        elif hasattr(self, "feature_names_in_"):
+            del self.feature_names_in_
+        X_train = np.asarray(X_train, dtype=float)
+        y_train = np.asarray(y_train)
         n, p = X_train.shape
-        if q is None:
-            q = min(n, p)
-
-        if patience is not None and min_k + patience > q:
-            patience = None
-
-        use_early_stop = (patience is not None
-                          and X_val is not None
-                          and y_val is not None)
+        self.n_features_in_ = p
+        q, k, support_sizes = resolve_model_sizes(
+            n,
+            p,
+            q=q,
+            k=k,
+            mandatory_features=mandatory_features,
+        )
 
         # Prepend intercept column
         X_fw = np.hstack([np.ones((n, 1)), X_train])
@@ -108,7 +172,7 @@ class model:
             X_fw, y_train,
             q=q,
             Niter=Niter,
-            lam=lam_ridge,
+            lam=lambda_selection_value,
             alpha=alpha,
             scale=scale,
             verbose=verbose,
@@ -116,66 +180,41 @@ class model:
             model_type='logit',
             C=2,
             inner_tol=inner_tol,
+            k_values=support_sizes,
         )
 
-        all_subsets = [np.array(m) - 1 for m in result.models]
+        self.subset_list = [np.asarray(m, dtype=int) - 1 for m in result.models]
+        self.subset_sizes_ = np.asarray(support_sizes, dtype=int)
+        self.n_iters_ = np.asarray(result.niters, dtype=int)
 
-        if use_early_stop:
-            best_acc = -np.inf
-            no_improve_count = 0
-            stop_k = q
+        self.lambda_selection_ = lambda_selection_value
+        self.lambda_selection = lambda_selection_value
+        self.lam_ridge = lambda_selection_value
 
-            for k_idx in range(q):
-                sub = all_subsets[k_idx]
-                if len(sub) == 0:
-                    acc_k = 0.0
-                else:
-                    clf = LogisticRegression(penalty=None, solver='lbfgs', max_iter=5000)
-                    clf.fit(X_train[:, sub], y_train)
-                    acc_k = np.mean(clf.predict(X_val[:, sub]) == y_val)
-
-                if acc_k > best_acc:
-                    best_acc = acc_k
-                    no_improve_count = 0
-                else:
-                    no_improve_count += 1
-
-                if (k_idx + 1) >= min_k and no_improve_count >= patience:
-                    stop_k = k_idx + 1
-                    if verbose:
-                        print(f"  Early stopping at k={stop_k} "
-                              f"(no improvement for {patience} steps)")
-                    break
-
-            self.subset_list = all_subsets[:stop_k]
-        else:
-            self.subset_list = all_subsets
-
-        self.lam_ridge = lam_ridge
-
-        # If validation data provided, find best k* by accuracy
         self.subset = None
         self.accuracy = None
         self.coef_ = None
-        if X_val is not None and y_val is not None:
-            acc_list = []
-            coef_list = []
-            for sub in self.subset_list:
-                if len(sub) == 0:
-                    acc_list.append(0.0)
-                    coef_list.append(np.zeros(p))
-                    continue
-                clf = LogisticRegression(penalty=None, solver='lbfgs', max_iter=5000)
-                clf.fit(X_train[:, sub], y_train)
-                acc = np.mean(clf.predict(X_val[:, sub]) == y_val)
-                acc_list.append(acc)
-                coef_pred = np.zeros(p)
-                coef_pred[sub] = clf.coef_.ravel()
-                coef_list.append(coef_pred)
-
-            ind_opt = np.argmax(acc_list)
-            self.subset = self.subset_list[ind_opt]
-            self.accuracy = acc_list[ind_opt]
-            self.coef_ = coef_list[ind_opt]
-
-        return
+        set_common_result_aliases(self, family='binomial')
+        finalize_support_refit(
+            self,
+            X_train,
+            y_train,
+            self.subset_list,
+            support_sizes,
+            family='binomial',
+            p=p,
+            fixed_k=k,
+            X_val=X_val,
+            y_val=y_val,
+            refit=refit,
+            lambda_refit=lambda_refit,
+            refit_rule=refit_rule,
+            refit_measure=refit_measure,
+            refit_lambda_grid=refit_lambda_grid,
+            refit_n_folds=refit_n_folds,
+            random_state=random_state,
+            standardize=standardize_refit,
+            patience=None if k is not None else patience,
+            min_k=min_k,
+        )
+        return self

@@ -13,8 +13,9 @@ Two methods are available:
 
 - **Frank-Wolfe method** (``method='fw'``, default): Frank-Wolfe homotopy
   algorithm.  Sparsity is controlled by ``k`` (model size): COMBSS returns
-  selected features for each ``k = 1, ..., q``.  The ``lam_ridge`` parameter
-  is an optional ridge regularisation on the coefficients in the inner solver.
+  selected features for each ``k = 1, ..., q`` or can fit one exact ``k``.
+  ``lambda_selection`` regularises only the inner selector; ``lambda_refit``
+  controls the stored final predictive model.
 
 - **Original method** (``method='original'``): Adam optimiser with a dynamic
   lambda grid, as proposed in Moka et al. (2024).  Sparsity is controlled by
@@ -54,11 +55,14 @@ model.  Labels ``y`` must be in ``{1, ..., C}``.
 combss.cv
 ---------
 
-Leave-one-out cross-validation for selecting the ridge penalty
-``lam_ridge`` in the COMBSS Frank-Wolfe algorithm.
+Leakage-free nested cross-validation for model-size selection. COMBSS feature
+selection is rerun inside every outer training fold, and the final model is
+refit on all observations at the chosen size.
 
-Note: the ``lambda_grid`` in this module contains **ridge penalty** values,
-not the sparsity penalty lambda used in the original COMBSS method.
+.. autofunction:: combss.cv.cross_validate
+
+The historical full-data-selection helper remains available with a
+deprecation warning:
 
 .. autofunction:: combss.cv.select_lambda
 

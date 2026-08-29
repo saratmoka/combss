@@ -4,41 +4,46 @@ Quick Start
 Linear regression
 -----------------
 
-With validation data (selects best subset automatically):
+With a fixed model size and a stored final ridge model:
 
 .. code-block:: python
 
    import combss
    from sklearn.datasets import make_regression
-   from sklearn.model_selection import train_test_split
 
    X, y = make_regression(n_samples=1000, n_features=50, n_informative=5,
                           noise=0.1, random_state=42)
-   X_train, X_val, y_train, y_val = train_test_split(X, y, test_size=0.4)
+   model = combss.linear.model().fit(
+       X, y, k=5, lambda_refit=None,
+       refit_rule="lambda.1se", random_state=42,
+   )
 
-   model = combss.linear.model()
-   model.fit(X_train, y_train, X_val=X_val, y_val=y_val, q=10)
-
-   print("Best subset:", model.subset)
-   print("Best MSE:", model.mse)
-
-   for k, feat in enumerate(model.subset_list, 1):
-       print(f"k={k:2d}  features={feat.tolist()}")
+   print("Selected subset:", model.subset_)
+   print("Final ridge penalty:", model.lambda_refit_)
+   prediction = model.predict(X[:10])
 
 Without validation data (returns subset path only):
 
 .. code-block:: python
 
    model = combss.linear.model()
-   model.fit(X_train, y_train, q=10)
+   model.fit(X, y, q=10)
 
-   for k, feat in enumerate(model.subset_list, 1):
+   for k, feat in zip(model.subset_sizes_, model.subset_list_):
        print(f"k={k:2d}  features={feat.tolist()}")
+
+Path-only fits intentionally cannot predict. Use a fixed ``k``, validation
+data, or :func:`combss.cv.cross_validate` to create a final model.
 
 To use the original Adam + dynamic-lambda method from v1.x:
 
 .. code-block:: python
 
+   from sklearn.model_selection import train_test_split
+
+   X_train, X_val, y_train, y_val = train_test_split(
+       X, y, test_size=0.3, random_state=42
+   )
    model = combss.linear.model()
    model.fit(X_train, y_train, X_val=X_val, y_val=y_val,
              q=10, method='original')
@@ -54,17 +59,15 @@ Binary logistic regression
 
    import combss
 
-   # X_train, X_val : (n, p) feature matrices
-   # y_train, y_val : binary labels {0, 1}
+   # X_train, X_test : feature matrices
+   # y_train : binary labels {0, 1}
 
-   model = combss.logistic.model()
-   model.fit(X_train, y_train, X_val=X_val, y_val=y_val, q=15)
+   model = combss.logistic.model().fit(
+       X_train, y_train, k=10, lambda_refit=0.05,
+   )
 
-   print("Best subset:", model.subset)
-   print("Best accuracy:", model.accuracy)
-
-   for k, feat in enumerate(model.subset_list, 1):
-       print(f"k={k:2d}  features={feat.tolist()}")
+   prediction = model.predict(X_test)
+   probability = model.predict_proba(X_test)
 
 Multinomial logistic regression
 -------------------------------
@@ -86,34 +89,37 @@ Multinomial logistic regression
 
    C = len(np.unique(y_train))
 
-   model = combss.multinomial.model()
-   model.fit(X_train, y_train, X_val=X_test, y_val=y_test, q=20, C=C)
+   model = combss.multinomial.model().fit(
+       X_train, y_train, k=20, C=C,
+       lambda_refit=None, refit_rule="lambda.1se", random_state=42,
+   )
 
-   print("Best subset:", model.subset)
-   print("Best accuracy:", model.accuracy)
+   probability = model.predict_proba(X_test)
 
-   for k, feat in enumerate(model.subset_list, 1):
-       print(f"k={k:2d}  features={feat.tolist()}")
+Leakage-free model-size selection
+---------------------------------
 
-Lambda selection via LOOCV
---------------------------
-
-Select the ridge penalty using leave-one-out cross-validation:
+When the model size is unknown, rerun selection inside every outer fold:
 
 .. code-block:: python
 
    import combss
 
-   # Classification
-   best_lam, best_lam_per_k, cv_df = combss.cv.select_lambda(
+   model = combss.cv.cross_validate(
        X_train, y_train,
-       q=15, C=4,
-       model_type='multinomial',
+       family="multinomial",
+       k_grid=range(1, 16),
+       n_folds=5,
+       selection_rule="1se",
+       lambda_refit=None,
+       refit_rule="lambda.1se",
+       random_state=42,
    )
 
-   # Linear regression
-   best_lam, best_lam_per_k, cv_df = combss.cv.select_lambda(
-       X_train, y_train,
-       q=15,
-       model_type='linear',
-   )
+   print(model.best_k_)
+   print(model.outer_cv_results_)
+   prediction = model.predict(X_test)
+
+``lambda_selection`` affects only the COMBSS inner optimisation.
+``lambda_refit`` affects only the final predictive model; use a number for an
+exact value, zero for an unpenalised fit, or ``None`` for training-only tuning.
