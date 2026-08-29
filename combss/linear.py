@@ -17,6 +17,7 @@ import numpy as np
 from numpy.linalg import pinv
 import combss._opt_lm as olm
 import combss._opt_glm as oglm
+from combss._params import resolve_lambda_selection, set_common_result_aliases
 
 
 class model:
@@ -67,7 +68,7 @@ class model:
             method='fw',
             # --- Frank-Wolfe method parameters ---
             Niter=25,
-            lam_ridge=0,
+            lam_ridge=None,
             alpha=0.01,
             scale=True,
             verbose=True,
@@ -86,7 +87,8 @@ class model:
             gd_maxiter=1000,
             gd_tol=1e-5,
             cg_maxiter=None,
-            cg_tol=1e-5):
+            cg_tol=1e-5,
+            lambda_selection=None):
         """
         Fit the COMBSS model for linear regression.
 
@@ -112,9 +114,11 @@ class model:
         -------------------------------------
         Niter : int
             Number of homotopy iterations (default 25).
-        lam_ridge : float
-            Ridge regularisation parameter for the inner solver (default 0).
-            This is NOT the sparsity penalty lambda used in the original method.
+        lam_ridge : float or None
+            Deprecated alias for ``lambda_selection``.
+        lambda_selection : float or None
+            Ridge regularisation inside the COMBSS inner solver. The public
+            default is 0. This does not determine sparsity; ``k`` does.
         alpha : float
             Frank-Wolfe step size (default 0.01).
         scale : bool
@@ -163,6 +167,10 @@ class model:
         """
 
         if method == 'fw':
+            lambda_selection_value = resolve_lambda_selection(
+                lambda_selection=lambda_selection,
+                lam_ridge=lam_ridge,
+            )
             n, p = X_train.shape
             if q is None:
                 q = min(n, p)
@@ -185,7 +193,7 @@ class model:
                     X_fw, y_train,
                     q=q,
                     Niter=Niter,
-                    lam=lam_ridge,
+                    lam=lambda_selection_value,
                     alpha=alpha,
                     scale=scale,
                     verbose=verbose,
@@ -202,7 +210,7 @@ class model:
                     X_fw, y_train,
                     q=q,
                     Niter=Niter,
-                    lam=lam_ridge,
+                    lam=lambda_selection_value,
                     alpha=alpha,
                     scale=scale,
                     verbose=verbose,
@@ -243,7 +251,9 @@ class model:
 
                 self.subset_list = all_subsets[:stop_k]
 
-            self.lam_ridge = lam_ridge
+            self.lambda_selection_ = lambda_selection_value
+            self.lambda_selection = lambda_selection_value
+            self.lam_ridge = lambda_selection_value
 
             # If validation data provided, find best k* by MSE
             self.subset = None
@@ -299,4 +309,9 @@ class model:
         else:
             raise ValueError(f"Unknown method '{method}'. Use 'fw' or 'original'.")
 
-        return
+        if method == 'original':
+            self.lambda_selection_ = None
+            self.lambda_selection = None
+            self.lam_ridge = None
+        set_common_result_aliases(self, family='gaussian')
+        return self

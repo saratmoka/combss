@@ -1,2 +1,5 @@
 # macOS Finder metadata
 .DS_Store
+__pycache__/
+.pytest_cache/
+*.py[cod]

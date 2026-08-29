@@ -12,6 +12,7 @@ multinomial model.
 import numpy as np
 from sklearn.linear_model import LogisticRegression
 import combss._opt_glm as oglm
+from combss._params import resolve_lambda_selection, set_common_result_aliases
 
 
 class model:
@@ -46,14 +47,15 @@ class model:
             q=None,
             C=None,
             Niter=25,
-            lam_ridge=0,
+            lam_ridge=None,
             alpha=0.01,
             scale=True,
             verbose=True,
             mandatory_features=None,
             inner_tol=1e-4,
             patience=20,
-            min_k=20):
+            min_k=20,
+            lambda_selection=None):
         """
         Fit the COMBSS model for multinomial logistic regression.
 
@@ -74,8 +76,11 @@ class model:
             Number of classes. If None, inferred from y_train.
         Niter : int
             Number of homotopy iterations (default 25).
-        lam_ridge : float
-            Ridge regularisation parameter for the inner solver (default 0).
+        lam_ridge : float or None
+            Deprecated alias for ``lambda_selection``.
+        lambda_selection : float or None
+            Ridge regularisation inside the COMBSS inner solver. The public
+            default is 0; exact model size is controlled by ``k``.
         alpha : float
             Frank-Wolfe step size (default 0.01).
         scale : bool
@@ -95,6 +100,10 @@ class model:
             trigger (default 20). Capped so min_k + patience <= p.
         """
 
+        lambda_selection_value = resolve_lambda_selection(
+            lambda_selection=lambda_selection,
+            lam_ridge=lam_ridge,
+        )
         n, p = X_train.shape
         if q is None:
             q = min(n, p)
@@ -115,7 +124,7 @@ class model:
             X_fw, y_train,
             q=q,
             Niter=Niter,
-            lam=lam_ridge,
+            lam=lambda_selection_value,
             alpha=alpha,
             scale=scale,
             verbose=verbose,
@@ -158,7 +167,9 @@ class model:
         else:
             self.subset_list = all_subsets
 
-        self.lam_ridge = lam_ridge
+        self.lambda_selection_ = lambda_selection_value
+        self.lambda_selection = lambda_selection_value
+        self.lam_ridge = lambda_selection_value
 
         # If validation data provided, find best k* by accuracy
         self.subset = None
@@ -185,4 +196,5 @@ class model:
             self.accuracy = acc_list[ind_opt]
             self.coef_ = coef_list[ind_opt]
 
-        return
+        set_common_result_aliases(self, family='multinomial')
+        return self
