@@ -14,10 +14,14 @@ Both methods are accessed through the ``model`` class.
 """
 
 import numpy as np
-from numpy.linalg import pinv
 import combss._opt_lm as olm
 import combss._opt_glm as oglm
-from combss._params import resolve_lambda_selection, set_common_result_aliases
+from combss._params import (
+    resolve_lambda_selection,
+    resolve_model_sizes,
+    set_common_result_aliases,
+)
+from combss._refit import finalize_support_refit
 
 
 class model:
@@ -88,7 +92,16 @@ class model:
             gd_tol=1e-5,
             cg_maxiter=None,
             cg_tol=1e-5,
-            lambda_selection=None):
+            lambda_selection=None,
+            k=None,
+            refit='ridge',
+            lambda_refit=None,
+            refit_rule='lambda.min',
+            refit_measure=None,
+            refit_lambda_grid=None,
+            refit_n_folds=10,
+            random_state=None,
+            standardize_refit=True):
         """
         Fit the COMBSS model for linear regression.
 
@@ -171,114 +184,70 @@ class model:
                 lambda_selection=lambda_selection,
                 lam_ridge=lam_ridge,
             )
+            if hasattr(X_train, "columns"):
+                self.feature_names_in_ = np.asarray(X_train.columns, dtype=object)
+            X_train = np.asarray(X_train, dtype=float)
+            y_train = np.asarray(y_train)
             n, p = X_train.shape
-            if q is None:
-                q = min(n, p)
-
-            # Disable early stopping if min_k + patience exceeds q
-            if patience is not None and min_k + patience > q:
-                patience = None
-
-            # Determine whether to use early stopping
-            use_early_stop = (patience is not None
-                              and X_val is not None
-                              and y_val is not None)
+            self.n_features_in_ = p
+            q, k, support_sizes = resolve_model_sizes(
+                n,
+                p,
+                q=q,
+                k=k,
+                mandatory_features=mandatory_features,
+            )
 
             # Prepend intercept column
             X_fw = np.hstack([np.ones((n, 1)), X_train])
 
-            if not use_early_stop:
-                # Run all k = 1, ..., q at once
-                result = oglm.fw(
-                    X_fw, y_train,
-                    q=q,
-                    Niter=Niter,
-                    lam=lambda_selection_value,
-                    alpha=alpha,
-                    scale=scale,
-                    verbose=verbose,
-                    mandatory_features=mandatory_features,
-                    model_type='linear',
-                    inner_tol=inner_tol,
-                )
-                self.subset_list = [np.array(m) - 1 for m in result.models]
-    
-            else:
-                # Run with early stopping: evaluate one k at a time
-                # First run all k up to q (fw returns all at once)
-                result = oglm.fw(
-                    X_fw, y_train,
-                    q=q,
-                    Niter=Niter,
-                    lam=lambda_selection_value,
-                    alpha=alpha,
-                    scale=scale,
-                    verbose=verbose,
-                    mandatory_features=mandatory_features,
-                    model_type='linear',
-                    inner_tol=inner_tol,
-                )
-                all_subsets = [np.array(m) - 1 for m in result.models]
-
-                # Evaluate validation MSE incrementally with early stopping
-                best_mse = np.inf
-                no_improve_count = 0
-                stop_k = q
-
-                for k_idx in range(q):
-                    sub = all_subsets[k_idx]
-                    if len(sub) == 0:
-                        mse_k = np.inf
-                    else:
-                        X_hat = X_train[:, sub]
-                        beta_hat = pinv(X_hat.T @ X_hat) @ (X_hat.T @ y_train)
-                        y_pred = X_val[:, sub] @ beta_hat
-                        mse_k = np.mean((y_val - y_pred) ** 2)
-
-                    if mse_k < best_mse:
-                        best_mse = mse_k
-                        no_improve_count = 0
-                    else:
-                        no_improve_count += 1
-
-                    # Check early stopping after min_k
-                    if (k_idx + 1) >= min_k and no_improve_count >= patience:
-                        stop_k = k_idx + 1
-                        if verbose:
-                            print(f"  Early stopping at k={stop_k} "
-                                  f"(no improvement for {patience} steps)")
-                        break
-
-                self.subset_list = all_subsets[:stop_k]
+            result = oglm.fw(
+                X_fw, y_train,
+                q=q,
+                Niter=Niter,
+                lam=lambda_selection_value,
+                alpha=alpha,
+                scale=scale,
+                verbose=verbose,
+                mandatory_features=mandatory_features,
+                model_type='linear',
+                inner_tol=inner_tol,
+                k_values=support_sizes,
+            )
+            self.subset_list = [np.asarray(m, dtype=int) - 1 for m in result.models]
+            self.subset_sizes_ = np.asarray(support_sizes, dtype=int)
+            self.n_iters_ = np.asarray(result.niters, dtype=int)
 
             self.lambda_selection_ = lambda_selection_value
             self.lambda_selection = lambda_selection_value
             self.lam_ridge = lambda_selection_value
 
-            # If validation data provided, find best k* by MSE
             self.subset = None
             self.mse = None
             self.coef_ = None
-            if X_val is not None and y_val is not None:
-                mse_list = []
-                beta_list = []
-                for sub in self.subset_list:
-                    if len(sub) == 0:
-                        mse_list.append(np.inf)
-                        beta_list.append(np.zeros(p))
-                        continue
-                    X_hat = X_train[:, sub]
-                    beta_hat = pinv(X_hat.T @ X_hat) @ (X_hat.T @ y_train)
-                    y_pred = X_val[:, sub] @ beta_hat
-                    mse_list.append(np.mean((y_val - y_pred) ** 2))
-                    beta_pred = np.zeros(p)
-                    beta_pred[sub] = beta_hat
-                    beta_list.append(beta_pred)
-
-                ind_opt = np.argmin(mse_list)
-                self.subset = self.subset_list[ind_opt]
-                self.mse = mse_list[ind_opt]
-                self.coef_ = beta_list[ind_opt]
+            set_common_result_aliases(self, family='gaussian')
+            finalize_support_refit(
+                self,
+                X_train,
+                y_train,
+                self.subset_list,
+                support_sizes,
+                family='gaussian',
+                p=p,
+                fixed_k=k,
+                X_val=X_val,
+                y_val=y_val,
+                refit=refit,
+                lambda_refit=lambda_refit,
+                refit_rule=refit_rule,
+                refit_measure=refit_measure,
+                refit_lambda_grid=refit_lambda_grid,
+                refit_n_folds=refit_n_folds,
+                random_state=random_state,
+                standardize=standardize_refit,
+                patience=None if k is not None else patience,
+                min_k=min_k,
+            )
 
         elif method == 'original':
             if X_val is None or y_val is None:

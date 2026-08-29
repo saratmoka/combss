@@ -10,9 +10,13 @@ multinomial model.
 """
 
 import numpy as np
-from sklearn.linear_model import LogisticRegression
 import combss._opt_glm as oglm
-from combss._params import resolve_lambda_selection, set_common_result_aliases
+from combss._params import (
+    resolve_lambda_selection,
+    resolve_model_sizes,
+    set_common_result_aliases,
+)
+from combss._refit import finalize_support_refit
 
 
 class model:
@@ -55,7 +59,16 @@ class model:
             inner_tol=1e-4,
             patience=20,
             min_k=20,
-            lambda_selection=None):
+            lambda_selection=None,
+            k=None,
+            refit='ridge',
+            lambda_refit=None,
+            refit_rule='lambda.min',
+            refit_measure=None,
+            refit_lambda_grid=None,
+            refit_n_folds=10,
+            random_state=None,
+            standardize_refit=True):
         """
         Fit the COMBSS model for multinomial logistic regression.
 
@@ -104,18 +117,21 @@ class model:
             lambda_selection=lambda_selection,
             lam_ridge=lam_ridge,
         )
+        if hasattr(X_train, "columns"):
+            self.feature_names_in_ = np.asarray(X_train.columns, dtype=object)
+        X_train = np.asarray(X_train, dtype=float)
+        y_train = np.asarray(y_train)
         n, p = X_train.shape
-        if q is None:
-            q = min(n, p)
+        self.n_features_in_ = p
+        q, k, support_sizes = resolve_model_sizes(
+            n,
+            p,
+            q=q,
+            k=k,
+            mandatory_features=mandatory_features,
+        )
         if C is None:
             C = len(np.unique(y_train))
-
-        if patience is not None and min_k + patience > q:
-            patience = None
-
-        use_early_stop = (patience is not None
-                          and X_val is not None
-                          and y_val is not None)
 
         # Prepend intercept column
         X_fw = np.hstack([np.ones((n, 1)), X_train])
@@ -132,69 +148,41 @@ class model:
             model_type='multinomial',
             C=C,
             inner_tol=inner_tol,
+            k_values=support_sizes,
         )
 
-        all_subsets = [np.array(m) - 1 for m in result.models]
-
-        if use_early_stop:
-            best_acc = -np.inf
-            no_improve_count = 0
-            stop_k = q
-
-            for k_idx in range(q):
-                sub = all_subsets[k_idx]
-                if len(sub) == 0:
-                    acc_k = 0.0
-                else:
-                    clf = LogisticRegression(penalty=None, solver='lbfgs', max_iter=5000)
-                    clf.fit(X_train[:, sub], y_train)
-                    acc_k = np.mean(clf.predict(X_val[:, sub]) == y_val)
-
-                if acc_k > best_acc:
-                    best_acc = acc_k
-                    no_improve_count = 0
-                else:
-                    no_improve_count += 1
-
-                if (k_idx + 1) >= min_k and no_improve_count >= patience:
-                    stop_k = k_idx + 1
-                    if verbose:
-                        print(f"  Early stopping at k={stop_k} "
-                              f"(no improvement for {patience} steps)")
-                    break
-
-            self.subset_list = all_subsets[:stop_k]
-        else:
-            self.subset_list = all_subsets
+        self.subset_list = [np.asarray(m, dtype=int) - 1 for m in result.models]
+        self.subset_sizes_ = np.asarray(support_sizes, dtype=int)
+        self.n_iters_ = np.asarray(result.niters, dtype=int)
 
         self.lambda_selection_ = lambda_selection_value
         self.lambda_selection = lambda_selection_value
         self.lam_ridge = lambda_selection_value
 
-        # If validation data provided, find best k* by accuracy
         self.subset = None
         self.accuracy = None
         self.coef_ = None
-        if X_val is not None and y_val is not None:
-            acc_list = []
-            coef_list = []
-            for sub in self.subset_list:
-                if len(sub) == 0:
-                    acc_list.append(0.0)
-                    coef_list.append(np.zeros((C, p)))
-                    continue
-                clf = LogisticRegression(penalty=None, solver='lbfgs', max_iter=5000)
-                clf.fit(X_train[:, sub], y_train)
-                acc = np.mean(clf.predict(X_val[:, sub]) == y_val)
-                acc_list.append(acc)
-                coef_pred = np.zeros((C, p))
-                coef_pred[:, sub] = clf.coef_
-                coef_list.append(coef_pred)
-
-            ind_opt = np.argmax(acc_list)
-            self.subset = self.subset_list[ind_opt]
-            self.accuracy = acc_list[ind_opt]
-            self.coef_ = coef_list[ind_opt]
-
         set_common_result_aliases(self, family='multinomial')
+        finalize_support_refit(
+            self,
+            X_train,
+            y_train,
+            self.subset_list,
+            support_sizes,
+            family='multinomial',
+            p=p,
+            fixed_k=k,
+            X_val=X_val,
+            y_val=y_val,
+            refit=refit,
+            lambda_refit=lambda_refit,
+            refit_rule=refit_rule,
+            refit_measure=refit_measure,
+            refit_lambda_grid=refit_lambda_grid,
+            refit_n_folds=refit_n_folds,
+            random_state=random_state,
+            standardize=standardize_refit,
+            patience=None if k is not None else patience,
+            min_k=min_k,
+        )
         return self

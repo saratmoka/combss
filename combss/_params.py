@@ -37,22 +37,61 @@ def resolve_lambda_selection(lambda_selection=None, lam_ridge=None):
     return float(value)
 
 
+def resolve_model_sizes(n, p, q=None, k=None, mandatory_features=None):
+    """Validate path/fixed model sizes and return the sizes to select."""
+    mandatory = [] if mandatory_features is None else mandatory_features
+    mandatory_count = len({int(value) for value in mandatory})
+
+    if k is not None:
+        if isinstance(k, bool) or not isinstance(k, numbers.Integral):
+            raise ValueError("`k` must be an integer model size.")
+        k = int(k)
+        if k < 1 or k > min(n, p):
+            raise ValueError("`k` must be between 1 and min(n, p).")
+
+    if q is None:
+        q = k if k is not None else min(n, p)
+    if isinstance(q, bool) or not isinstance(q, numbers.Integral):
+        raise ValueError("`q` must be an integer model size.")
+    q = int(q)
+    if q < 1 or q > p:
+        raise ValueError("`q` must be between 1 and the number of predictors.")
+    if k is not None and k > q:
+        raise ValueError("`k` cannot exceed `q`.")
+    if q < mandatory_count:
+        raise ValueError(
+            "`q` cannot be smaller than the number of mandatory features."
+        )
+
+    first_k = max(1, mandatory_count)
+    support_sizes = [k] if k is not None else list(range(first_k, q + 1))
+    return q, k, support_sizes
+
+
 def set_common_result_aliases(estimator, family):
     """Populate conventional fitted attributes without breaking old names."""
     estimator.family_ = family
     estimator.subset_list_ = getattr(estimator, "subset_list", None)
     estimator.subset_ = getattr(estimator, "subset", None)
-    estimator.best_k_ = (
-        int(len(estimator.subset_)) if estimator.subset_ is not None else None
+    estimator.best_k_ = getattr(
+        estimator,
+        "best_k_",
+        int(len(estimator.subset_)) if estimator.subset_ is not None else None,
     )
-    estimator.intercept_ = None
-    estimator.classes_ = None
-    estimator.final_model_ = None
-    estimator.lambda_refit_ = None
-    estimator.lambda_refit_min_ = None
-    estimator.lambda_refit_1se_ = None
-    estimator.refit_rule_ = None
-    estimator.refit_measure_ = None
-    estimator.cv_results_ = None
-    estimator.preprocessing_ = None
-
+    defaults = {
+        "intercept_": None,
+        "classes_": None,
+        "final_model_": None,
+        "lambda_refit_": None,
+        "lambda_refit_min_": None,
+        "lambda_refit_1se_": None,
+        "C_refit_": None,
+        "alpha_refit_": None,
+        "refit_rule_": None,
+        "refit_measure_": None,
+        "cv_results_": None,
+        "preprocessing_": None,
+    }
+    for name, value in defaults.items():
+        if not hasattr(estimator, name):
+            setattr(estimator, name, value)
